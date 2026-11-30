@@ -64,11 +64,24 @@ daemon:
   no_task_sleep: 60       # poll interval when no project has tasks = max pickup delay for a new task
   limit_sleep: 1200       # sleep when usage limits are hit on the fallback model too
   fallback_model: opus
+  error_backoff: 60       # pause of a project after a failed session; doubles with every failure in a row
+  error_backoff_max: 3600 # ...up to this cap
+  error_notify_after: 3   # failures in a row before the operator gets a Telegram message (0 = never)
+  log_max_mb: 5           # daemon.log is rotated at this size
+  log_keep: 3             # ...into daemon.log.1 … daemon.log.N
 
 telegram:
   token_env: AUTOPILOT_TG_TOKEN   # or `token: "..."` literal (not recommended)
   allowed_chats: [123456789]      # who may control the bot
 ```
+
+## When a session fails
+
+A session that cannot start (unwritable `autopilot/state/`, missing prompt, `claude` not launching) or exits with an error pauses **only its own project**; the scan goes on to the next project by priority. The pause starts at `error_backoff` and doubles with every failure in a row up to `error_backoff_max`; a successful session resets it. After `error_notify_after` failures in a row the daemon messages `telegram.allowed_chats` with the task and the error text, and once more when the project recovers.
+
+`autopilot status` (and `/status` in Telegram) lists the paused projects with the failure count, the reason and the time of the next attempt. To retry right away, touch the registry — `autopilot resume <name>` or the bot's `/resume <name>`: any registry change lifts the pauses. The state is in memory only, so a daemon restart retries everything too.
+
+`daemon.log` never grows past `log_max_mb`: it is rotated into `daemon.log.1 … .N`, a line repeated in a row is written once followed by a "repeated N more times" summary, and secrets (the Telegram bot token, tracker tokens) are masked. Telegram polling hiccups (502/429/timeouts) are not logged one by one — only "connection lost" after 3 failures in a row and "connection restored".
 
 ## gleb_tasks as the tracker
 

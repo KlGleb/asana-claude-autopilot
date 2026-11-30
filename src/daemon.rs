@@ -12,21 +12,26 @@
 //!   `autopilot.yaml` (для gleb_tasks разбор — это сетевой запрос резолва id);
 //! - «задач нет» пишется в лог один раз при переходе в простой, а не на каждом круге;
 //! - повторяющаяся ошибка конфига проекта логируется один раз, пока не изменится.
+//!
+//! Ошибка сессии (AUTOPILOT-4) ставит на паузу только свой проект — см. `backoff`:
+//! обход идёт дальше по приоритетам, пауза растёт с каждой ошибкой подряд, после
+//! `daemon.error_notify_after` ошибок оператор получает сообщение в Telegram, а
+//! `status.json` показывает все такие паузы. Любое изменение реестра
+//! (`autopilot resume <имя>`, кнопка в Telegram) снимает паузы досрочно.
 
+use crate::backoff::{ErrorBook, Policy};
+use crate::logger::{self, log};
 use crate::registry::{
-    daemon_pid, global_dir, stop_file, DaemonStatus, GlobalConfig, Registry,
+    daemon_pid, global_dir, projects_file, stop_file, DaemonStatus, GlobalConfig, ProjectEntry,
+    Registry,
 };
 use crate::runner::{self, Outcome};
-use crate::{telegram, Client, Settings};
+use crate::{telegram, Client, Settings, Task};
 use chrono::Local;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
-
-fn log(msg: &str) {
-    println!("[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
-}
 
 /// Кэш разобранных конфигов проектов: ключ — каталог `autopilot/`, значение —
 /// mtime его `autopilot.yaml` на момент разбора и сам `Settings`. Перечитывается,
@@ -41,7 +46,7 @@ struct SettingsCache {
 
 impl SettingsCache {
     fn mtime(dir: &Path) -> Option<SystemTime> {
-        std::fs::metadata(dir.join("autopilot.yaml")).and_then(|m| m.modified()).ok()
+        mtime_of(&dir.join("autopilot.yaml"))
     }
 
     /// `Settings` проекта из кэша или заново; при ошибке — None (ошибка уже залогирована).
@@ -95,8 +100,31 @@ pub fn status_text() -> String {
                 st.updated_at
             )),
             "limit_sleep" => out.push_str(&format!("Сейчас: пауза из-за лимита (с {})\n", st.updated_at)),
-            "idle" => out.push_str(&format!("Сейчас: простой, задач нет (проверка {})\n", st.updated_at)),
+            "idle" if st.problems.is_empty() => {
+                out.push_str(&format!("Сейчас: простой, задач нет (проверка {})\n", st.updated_at))
+            }
+            "idle" => out.push_str(&format!(
+                "Сейчас: жду — проектов на паузе после ошибок: {}, в остальных задач нет (проверка {})\n",
+                st.problems.len(),
+                st.updated_at
+            )),
+            "error" => out.push_str(&format!(
+                "Сейчас: ошибка сессии «{}» [{}] ({}): {}\n",
+                st.task_name.as_deref().unwrap_or("?"),
+                st.project.as_deref().unwrap_or("?"),
+                st.updated_at,
+                st.error.as_deref().unwrap_or("?")
+            )),
             _ => {}
+        }
+        if !st.problems.is_empty() {
+            out.push_str("\n⚠️ Паузы после ошибок:\n");
+            for p in &st.problems {
+                out.push_str(&format!(
+                    "  {} — ошибок подряд: {} (с {}), задача «{}»\n      {}\n      следующая попытка: {} (раньше: autopilot resume {})\n",
+                    p.project, p.failures, p.since, p.task_name, p.error, p.retry_at, p.project
+                ));
+            }
         }
     }
 
@@ -114,9 +142,14 @@ pub fn status_text() -> String {
 
 /// Тело демона (вызывается скрытой командой `autopilot __daemon`).
 pub fn run() {
-    let _ = std::fs::create_dir_all(global_dir());
+    if let Err(e) = std::fs::create_dir_all(global_dir()) {
+        log(&format!("Не удалось создать {}: {e}", global_dir().display()));
+    }
     let _ = std::fs::remove_file(stop_file());
-    let _ = std::fs::write(crate::registry::pid_file(), std::process::id().to_string());
+    if let Err(e) = std::fs::write(crate::registry::pid_file(), std::process::id().to_string()) {
+        // Без pid-файла `autopilot status/stop` не увидят демон — об этом надо знать.
+        log(&format!("Не удалось записать {}: {e}", crate::registry::pid_file().display()));
+    }
 
     log(&format!("Автопилот-демон запущен (pid {}).", std::process::id()));
 
@@ -147,34 +180,63 @@ pub fn run() {
     let mut settings_cache = SettingsCache::default();
     // true, пока демон в простое: «задач нет» логируется один раз на вход в простой.
     let mut idle_logged = false;
+    // Паузы проектов после ошибок сессий.
+    let mut errors = ErrorBook::default();
+    let mut registry_mtime = mtime_of(&projects_file());
 
     'outer: loop {
         if runner::stop_requested() {
             break;
         }
 
-        let gcfg = GlobalConfig::load().unwrap_or_default();
+        let gcfg = load_global_config();
+        logger::set_limits(gcfg.daemon.log_max_mb, gcfg.daemon.log_keep);
         let reg = match Registry::load() {
             Ok(r) => r,
             Err(e) => {
-                log(&format!("projects.yaml не читается: {e}"));
+                logger::changed("projects.yaml", &format!("projects.yaml не читается: {e}"));
                 if runner::sleep_checking_stop(60) {
                     break;
                 }
                 continue;
             }
         };
+        logger::cleared("projects.yaml", "projects.yaml снова читается.");
+
+        // Оператор тронул реестр (resume/pause/priority/add из CLI или Telegram) —
+        // значит, смотрит на автопилот: пробуем упавшие проекты сразу.
+        let mtime = mtime_of(&projects_file());
+        if mtime != registry_mtime {
+            registry_mtime = mtime;
+            if errors.retry_now(Local::now()) {
+                log("Реестр проектов изменён — паузы после ошибок сняты, пробую снова.");
+            }
+        }
+        let active = reg.sorted_active();
+        let names: Vec<&str> = active.iter().map(|p| p.name.as_str()).collect();
+        errors.retain(&names);
+        DaemonStatus::set_problems(errors.problems());
 
         let mut ran_session = false;
-        for project in reg.sorted_active() {
+        for project in active {
             if runner::stop_requested() {
                 break 'outer;
+            }
+            // Проект на паузе после ошибки — идём дальше по приоритетам.
+            if errors.paused(&project.name, Local::now()) {
+                continue;
             }
             let Some(settings) = settings_cache.get(project) else {
                 continue;
             };
+            logger::add_secret(&settings.token);
             let client = Client::new(settings);
             let Some((task, placement)) = runner::select_task(&client, project) else {
+                // Пауза истекла, а запускать нечего (задачу забрали или закрыли) — серия окончена.
+                if errors.clear(&project.name).is_some() {
+                    log(&format!("[{}] Задач больше нет — серия ошибок снята.", project.name));
+                    DaemonStatus::set_problems(errors.problems());
+                }
                 continue;
             };
 
@@ -205,8 +267,27 @@ pub fn run() {
                         }
                     }
                 }
-                Outcome::Ok | Outcome::Error => {
+                Outcome::Ok => {
                     model_override = None;
+                    if let Some(streak) = errors.clear(&project.name) {
+                        log(&format!(
+                            "[{}] Сессия прошла — серия из {} ошибок закончилась.",
+                            project.name, streak.count
+                        ));
+                        if streak.notified {
+                            telegram::notify(
+                                &gcfg.telegram,
+                                &format!(
+                                    "✅ Автопилот: проект «{}» снова работает (до этого ошибок подряд: {}).",
+                                    project.name, streak.count
+                                ),
+                            );
+                        }
+                    }
+                }
+                Outcome::Error(reason) => {
+                    model_override = None;
+                    on_session_error(&mut errors, &gcfg, project, &task, &reason);
                 }
             }
             // После сессии — обход заново, с самого приоритетного проекта.
@@ -214,14 +295,21 @@ pub fn run() {
         }
 
         if !ran_session {
-            let gcfg = GlobalConfig::load().unwrap_or_default();
             // status.json обновляется каждый круг (updated_at = время последней проверки),
             // а в лог простой попадает один раз — иначе при опросе раз в минуту он
             // забивался бы одинаковыми строками.
             DaemonStatus::set("idle", |_| {});
             if !idle_logged {
                 log(&format!(
-                    "Задач нет ни в одном активном проекте. Проверяю трекеры каждые {}.",
+                    "{} Проверяю трекеры каждые {}.",
+                    if errors.is_empty() {
+                        "Задач нет ни в одном активном проекте.".to_string()
+                    } else {
+                        format!(
+                            "Проектов на паузе после ошибок: {}, в остальных задач нет.",
+                            errors.problems().len()
+                        )
+                    },
                     human_secs(gcfg.daemon.no_task_sleep)
                 ));
                 idle_logged = true;
@@ -234,10 +322,79 @@ pub fn run() {
 
     DaemonStatus::set("stopped", |_| {});
     log("Автопилот-демон остановлен.");
+    logger::flush();
     let _ = std::fs::remove_file(crate::registry::pid_file());
     if let Some(mut c) = caffeinate {
         let _ = c.kill();
     }
+}
+
+/// Ошибка сессии: проект на паузу, причина — в лог и `status.json`, после
+/// `error_notify_after` ошибок подряд — сообщение оператору.
+fn on_session_error(
+    errors: &mut ErrorBook,
+    gcfg: &GlobalConfig,
+    project: &ProjectEntry,
+    task: &Task,
+    reason: &str,
+) {
+    let policy = Policy::from(&gcfg.daemon);
+    let reason = logger::mask(reason);
+    let rec = errors.record(&project.name, &task.gid, &task.name, &reason, policy, Local::now());
+    let retry_at = rec.until.format("%H:%M:%S").to_string();
+    log(&format!(
+        "[{}] Ошибка №{} подряд — проект на паузе {} (до {retry_at}), остальные проекты продолжают работать.",
+        project.name,
+        rec.count,
+        human_secs(rec.delay)
+    ));
+    DaemonStatus::set_problems(errors.problems());
+    DaemonStatus::set("error", |st| {
+        st.project = Some(project.name.clone());
+        st.task_gid = Some(task.gid.clone());
+        st.task_name = Some(task.name.clone());
+        st.error = Some(reason.clone());
+    });
+    if rec.notify {
+        log(&format!("[{}] Ошибок подряд: {} — уведомляю оператора.", project.name, rec.count));
+        telegram::notify(
+            &gcfg.telegram,
+            &format!(
+                "⚠️ Автопилот: в проекте «{name}» ошибок подряд: {count}.\n\
+                 Задача: «{task}» ({id})\n\
+                 Ошибка: {reason}\n\n\
+                 Проект на паузе до {retry_at}; с каждой ошибкой пауза растёт (до {max}), \
+                 остальные проекты работают. Попробовать сразу: /resume {name}",
+                name = project.name,
+                count = rec.count,
+                task = task.name,
+                id = task.display_id(),
+                max = human_secs(policy.max),
+            ),
+        );
+    }
+}
+
+/// `config.yaml` демона; битый файл не роняет демон, но и не подменяется молча
+/// значениями по умолчанию — ошибка логируется (один раз, пока не изменится).
+fn load_global_config() -> GlobalConfig {
+    match GlobalConfig::load() {
+        Ok(c) => {
+            logger::cleared("config.yaml", "config.yaml снова читается.");
+            c
+        }
+        Err(e) => {
+            logger::changed(
+                "config.yaml",
+                &format!("config.yaml не читается, работаю со значениями по умолчанию: {e}"),
+            );
+            GlobalConfig::default()
+        }
+    }
+}
+
+fn mtime_of(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Интервал в человеко-читаемом виде: «45 с», «1 мин», «2 мин 30 с».

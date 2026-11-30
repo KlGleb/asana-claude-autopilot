@@ -18,10 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub mod asana;
+pub mod backoff;
 pub mod claudecli;
 pub mod daemon;
 pub mod gleb_tasks;
 pub mod initproj;
+pub mod logger;
 pub mod registry;
 pub mod runner;
 pub mod telegram;
