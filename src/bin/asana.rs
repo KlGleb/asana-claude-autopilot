@@ -38,10 +38,11 @@ const USAGE: &str = r#"asana — лёгкая CLI трекера задач: Asa
   asana qa <gid> <comment|->           Комментарий + перенос в qa + assign оператору.
   asana done <gid> <comment|->         Комментарий + перенос в done + assign оператору.
   asana block <gid> <comment|->        Комментарий + assign оператору + перенос в blocked.
-  asana fields                         (gleb_tasks) Создать в workspace поля «Model» и «Effort»
-                                       (SELECT, для исполнителя Claude Code, необязательные) —
-                                       из них демон берёт модель и эффорт сессии. Имена полей
-                                       настраиваются в autopilot.yaml: fields: {model, effort}.
+  asana fields                         (gleb_tasks) Создать в workspace поля «Model», «Effort»
+                                       и «Engine» (SELECT, для исполнителя-агента, необязательные) —
+                                       из них демон берёт модель, эффорт и движок (claude/codex)
+                                       сессии. Имена полей настраиваются в autopilot.yaml:
+                                       fields: {model, effort, engine}.
   asana test <…>                       (gleb_tasks) Тест-кейсы и прогоны: отчёт о тестах в
                                        прогон трекера вместо комментариев. Подробно:
                                        `asana test --help`.
