@@ -368,7 +368,13 @@ fn main() {
 
     match cmd {
         "" | "help" | "--help" | "-h" => print!("{USAGE}"),
-        "__daemon" => daemon::run(),
+        "__daemon" => {
+            // Фоновый демон пишет в daemon.log сам (ротация, схлопывание повторов,
+            // маскировка секретов); stdout/stderr, направленные туда же командой
+            // start, остаются для паник и вывода дочерних процессов.
+            autopilot_core::logger::init_file(daemon_log_file());
+            daemon::run()
+        }
         "add" => cmd_add(&args[1..]),
         "remove" | "rm" => {
             let name = args.get(1).unwrap_or_else(|| die("usage: autopilot remove <name>"));

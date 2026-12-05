@@ -93,7 +93,7 @@ pub fn select_engine(field_value: Option<&str>, text: &str, project_default: Eng
     if let Some(v) = field_value {
         match Engine::parse(v) {
             Some(e) => return e,
-            None => crate::runner::log(&format!(
+            None => crate::logger::log(&format!(
                 "Поле движка = «{v}» не входит в {} — игнорирую",
                 ENGINE_OPTIONS.join("/")
             )),

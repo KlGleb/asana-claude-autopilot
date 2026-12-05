@@ -9,6 +9,7 @@
 use crate::{ApiError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME is not set"))
@@ -43,7 +44,7 @@ pub fn tg_offset_file() -> PathBuf {
     global_dir().join("telegram.offset")
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)
         .map_err(|e| ApiError(format!("mkdir {}: {e}", dir.display())))?;
@@ -227,6 +228,22 @@ pub struct DaemonCfg {
     pub no_task_sleep: u64,
     #[serde(default = "d_fallback_model")]
     pub fallback_model: String,
+    /// Пауза проекта после первой ошибки сессии, сек; с каждой следующей ошибкой
+    /// подряд удваивается (см. `backoff`).
+    #[serde(default = "d_error_backoff")]
+    pub error_backoff: u64,
+    /// Потолок паузы после ошибок, сек.
+    #[serde(default = "d_error_backoff_max")]
+    pub error_backoff_max: u64,
+    /// После скольких ошибок подряд уведомлять оператора в Telegram (0 = никогда).
+    #[serde(default = "d_error_notify_after")]
+    pub error_notify_after: u32,
+    /// Лимит размера `daemon.log`, МБ: при достижении лог уходит в архив.
+    #[serde(default = "d_log_max_mb")]
+    pub log_max_mb: u64,
+    /// Сколько архивов `daemon.log.N` хранить.
+    #[serde(default = "d_log_keep")]
+    pub log_keep: usize,
 }
 
 impl Default for DaemonCfg {
@@ -236,6 +253,11 @@ impl Default for DaemonCfg {
             limit_sleep: d_limit_sleep(),
             no_task_sleep: d_no_task_sleep(),
             fallback_model: d_fallback_model(),
+            error_backoff: d_error_backoff(),
+            error_backoff_max: d_error_backoff_max(),
+            error_notify_after: d_error_notify_after(),
+            log_max_mb: d_log_max_mb(),
+            log_keep: d_log_keep(),
         }
     }
 }
@@ -290,6 +312,21 @@ fn d_no_task_sleep() -> u64 {
 fn d_fallback_model() -> String {
     "opus".into()
 }
+fn d_error_backoff() -> u64 {
+    60
+}
+fn d_error_backoff_max() -> u64 {
+    3600
+}
+fn d_error_notify_after() -> u32 {
+    3
+}
+fn d_log_max_mb() -> u64 {
+    crate::logger::DEFAULT_MAX_MB
+}
+fn d_log_keep() -> usize {
+    crate::logger::DEFAULT_KEEP
+}
 
 impl GlobalConfig {
     pub fn load() -> Result<GlobalConfig> {
@@ -305,9 +342,30 @@ impl GlobalConfig {
 
 // ============================ Статус демона ============================
 
+/// Проект на паузе после ошибок сессий (см. `backoff`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Problem {
+    pub project: String,
+    #[serde(default)]
+    pub task_gid: String,
+    #[serde(default)]
+    pub task_name: String,
+    #[serde(default)]
+    pub error: String,
+    /// Сколько ошибок подряд.
+    #[serde(default)]
+    pub failures: u32,
+    /// Когда случилась первая ошибка серии.
+    #[serde(default)]
+    pub since: String,
+    /// Когда демон попробует проект снова.
+    #[serde(default)]
+    pub retry_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DaemonStatus {
-    /// idle | session | limit_sleep | stopped
+    /// idle | session | error | limit_sleep | stopped
     #[serde(default)]
     pub state: String,
     pub project: Option<String>,
@@ -315,15 +373,26 @@ pub struct DaemonStatus {
     pub task_name: Option<String>,
     pub model: Option<String>,
     pub session_log: Option<String>,
+    /// Текст ошибки для state = error.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Проекты на паузе после ошибок — пишутся при любом состоянии.
+    #[serde(default)]
+    pub problems: Vec<Problem>,
     #[serde(default)]
     pub updated_at: String,
 }
 
+/// Текущие паузы после ошибок: демон обновляет их через [`DaemonStatus::set_problems`],
+/// а [`DaemonStatus::set`] дописывает в каждый `status.json`, кто бы его ни писал
+/// (цикл демона или `run_session`).
+static PROBLEMS: Mutex<Vec<Problem>> = Mutex::new(Vec::new());
+
 impl DaemonStatus {
-    pub fn write(&self) {
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = write_atomic(&status_file(), &s);
-        }
+    pub fn write(&self) -> Result<()> {
+        let s = serde_json::to_string_pretty(self)
+            .map_err(|e| ApiError(format!("serialize status: {e}")))?;
+        write_atomic(&status_file(), &s)
     }
 
     pub fn read() -> DaemonStatus {
@@ -333,14 +402,23 @@ impl DaemonStatus {
             .unwrap_or_default()
     }
 
+    pub fn set_problems(problems: Vec<Problem>) {
+        *PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()) = problems;
+    }
+
     pub fn set(state: &str, f: impl FnOnce(&mut DaemonStatus)) {
         let mut st = DaemonStatus {
             state: state.into(),
             updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            problems: PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             ..Default::default()
         };
         f(&mut st);
-        st.write();
+        // Ошибка записи статуса пишется в лог один раз, пока не изменится или не уйдёт.
+        match st.write() {
+            Ok(()) => crate::logger::cleared("status.json", "status.json снова записывается."),
+            Err(e) => crate::logger::changed("status.json", &format!("status.json не записан: {e}")),
+        }
     }
 }
 

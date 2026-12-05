@@ -9,6 +9,7 @@
 //! Приоритет внутри проекта: in_progress → todo с дедлайном → reopen → todo.
 
 use crate::engine::{self, Engine};
+use crate::logger::{self, log};
 use crate::registry::{stop_file, GlobalConfig, ProjectEntry};
 use crate::{Client, Placement, Task};
 use chrono::Local;
@@ -21,13 +22,11 @@ use std::time::{Duration, Instant};
 
 pub enum Outcome {
     Ok,
-    Error,
+    /// Сессия не стартовала или упала; внутри — причина для лога, статуса и
+    /// уведомления оператору. Демон ставит проект на паузу (см. `backoff`).
+    Error(String),
     Limit,
     Stopped,
-}
-
-pub(crate) fn log(msg: &str) {
-    println!("[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
 }
 
 pub fn stop_requested() -> bool {
@@ -58,7 +57,10 @@ fn append_line(path: &Path, line: &str) {
 fn was_manually_cleared(client: &Client, task_gid: &str) -> bool {
     let stories = match client.get_stories(task_gid) {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(e) => {
+            log(&format!("Не удалось прочитать историю задачи {task_gid}: {e}"));
+            return false;
+        }
     };
     let agent = client.settings.agent_name.as_str();
     let marker = client.settings.manual_marker();
@@ -75,16 +77,45 @@ fn was_manually_cleared(client: &Client, task_gid: &str) -> bool {
         .any(|s| s.created_at > block_at && s.author() != agent)
 }
 
+/// Возвращает задачу оператору: сначала переназначение, потом комментарий с
+/// причиной. Порядок важен: если переназначить не удалось, задача останется на
+/// агенте и попадёт сюда на следующем круге — комментарий, написанный заранее,
+/// дублировался бы каждую минуту. false = задача осталась на агенте.
+fn return_to_operator(client: &Client, project: &ProjectEntry, task: &Task, comment: &str) -> bool {
+    let key = format!("return:{}:{}", project.name, task.gid);
+    if let Err(e) = client.set_assignee(&task.gid, Some(&client.settings.operator_gid)) {
+        logger::changed(
+            &key,
+            &format!("[{}] «{}»: не удалось переназначить на оператора: {e}", project.name, task.name),
+        );
+        return false;
+    }
+    logger::cleared(&key, &format!("[{}] «{}»: переназначена на оператора.", project.name, task.name));
+    if let Err(e) = client.add_comment(&task.gid, comment) {
+        log(&format!("[{}] «{}»: комментарий не добавлен: {e}", project.name, task.name));
+    }
+    true
+}
+
 /// Выбор задачи проекта (с побочными эффектами: возврат оператору задач из
 /// неправильных секций, авто-blocked по эвристике ручных действий).
 pub fn select_task(client: &Client, project: &ProjectEntry) -> Option<(Task, Placement)> {
     let today = Local::now().format("%Y-%m-%d").to_string();
     let settings = &client.settings;
 
+    // Трекер опрашивается каждую минуту — его недоступность логируем один раз,
+    // пока текст ошибки не изменится, и один раз отмечаем восстановление.
+    let tracker_key = format!("tasks:{}", project.name);
     let tasks = match client.get_assigned_tasks() {
-        Ok(t) => t,
+        Ok(t) => {
+            logger::cleared(&tracker_key, &format!("[{}] Трекер снова отвечает.", project.name));
+            t
+        }
         Err(e) => {
-            log(&format!("[{}] Не удалось получить задачи агента: {e}", project.name));
+            logger::changed(
+                &tracker_key,
+                &format!("[{}] Не удалось получить задачи агента: {e}", project.name),
+            );
             return None;
         }
     };
@@ -122,8 +153,7 @@ pub fn select_task(client: &Client, project: &ProjectEntry) -> Option<(Task, Pla
                     "[{}] §2.1: «{}» в секции {} → возвращаю оператору",
                     project.name, t.name, p.section_name
                 ));
-                let _ = client.add_comment(&t.gid, &settings.msg_not_approved(&p.section_name));
-                let _ = client.set_assignee(&t.gid, Some(&settings.operator_gid));
+                return_to_operator(client, project, &t, &settings.msg_not_approved(&p.section_name));
             }
             // Есть проект, но секция не сопоставлена с ролью → секции не соответствуют процессу.
             Some(_) => {
@@ -131,8 +161,7 @@ pub fn select_task(client: &Client, project: &ProjectEntry) -> Option<(Task, Pla
                     "[{}] Секции не соответствуют процессу: «{}» → возвращаю оператору",
                     project.name, t.name
                 ));
-                let _ = client.add_comment(&t.gid, &settings.msg_mismatch());
-                let _ = client.set_assignee(&t.gid, Some(&settings.operator_gid));
+                return_to_operator(client, project, &t, &settings.msg_mismatch());
             }
         }
     }
@@ -184,9 +213,11 @@ pub fn select_task(client: &Client, project: &ProjectEntry) -> Option<(Task, Pla
                 ));
             } else {
                 log(&format!("[{}] «{}» требует ручных действий → blocked", project.name, task.name));
-                let _ = client.add_comment(&task.gid, settings.msg_manual());
-                let _ = client.set_assignee(&task.gid, Some(&settings.operator_gid));
-                let _ = client.move_task_to_role(&task.gid, &placement.project_gid, "blocked");
+                if return_to_operator(client, project, &task, settings.msg_manual()) {
+                    if let Err(e) = client.move_task_to_role(&task.gid, &placement.project_gid, "blocked") {
+                        log(&format!("[{}] «{}»: не удалось переместить в blocked: {e}", project.name, task.name));
+                    }
+                }
                 continue;
             }
         }
@@ -297,23 +328,38 @@ pub fn run_session(
     use crate::registry::DaemonStatus;
 
     let apdir = project.autopilot_dir();
-    let _ = fs::create_dir_all(project.state_dir());
-    let _ = fs::create_dir_all(project.logs_dir());
+    // Любая ошибка подготовки возвращается с путём и текстом ОС: в инциденте
+    // AUTOPILOT-4 причина терялась, и сутки горячего цикла остались без диагноза.
+    let fail = |what: String| {
+        log(&format!("[{}] {what}", project.name));
+        Outcome::Error(what)
+    };
+    for dir in [project.state_dir(), project.logs_dir()] {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            return fail(format!("Не удалось создать каталог {}: {}", dir.display(), io_reason(&e)));
+        }
+    }
 
     let role = placement.role.clone().unwrap_or_else(|| "todo".into());
 
     // Полный контекст: описание + сабтаски + комментарии + история + связанные задачи
-    let full_task = client.get_task(&task.gid).unwrap_or_else(|_| task.clone());
+    let full_task = client.get_task(&task.gid).unwrap_or_else(|e| {
+        log(&format!(
+            "[{}] Не удалось перечитать задачу {} ({e}) — беру данные из списка задач",
+            project.name,
+            task.display_id()
+        ));
+        task.clone()
+    });
     let context = match client.build_task_context(&full_task, &role) {
         Ok(c) => c,
         Err(e) => {
-            log(&format!("[{}] Не удалось собрать контекст задачи {}: {e}", project.name, task.gid));
-            return Outcome::Error;
+            return fail(format!("Не удалось собрать контекст задачи {}: {e}", task.display_id()));
         }
     };
-    if fs::write(project.state_dir().join("current-task.md"), &context).is_err() {
-        log(&format!("[{}] Не удалось записать current-task.md", project.name));
-        return Outcome::Error;
+    let context_path = project.state_dir().join("current-task.md");
+    if let Err(e) = fs::write(&context_path, &context) {
+        return fail(format!("Не удалось записать {}: {}", context_path.display(), io_reason(&e)));
     }
 
     let (engine, model, effort) = session_params(&client.settings, &full_task, &context, model_override);
@@ -328,31 +374,32 @@ pub fn run_session(
         engine.name()
     ));
 
-    if role != "in_progress" {
-        if let Err(e) = client.move_task_to_role(&task.gid, &placement.project_gid, "in_progress") {
-            log(&format!("[{}] Не удалось переместить в in_progress: {e}", project.name));
-        }
-    }
-
+    // Промпт и лог сессии готовим ДО перемещения задачи: если сессия не может
+    // стартовать из-за файлов проекта, задача остаётся в своей секции.
     let prompt_path = apdir.join(&client.settings.prompt_file);
     let prompt = match fs::read_to_string(&prompt_path) {
         Ok(p) => p,
         Err(e) => {
-            log(&format!("[{}] Нет промпта {}: {e}", project.name, prompt_path.display()));
-            return Outcome::Error;
+            return fail(format!("Не удалось прочитать промпт {}: {}", prompt_path.display(), io_reason(&e)));
         }
     };
 
     let log_path = project
         .logs_dir()
         .join(format!("session-{}.log", Local::now().format("%Y%m%d-%H%M%S")));
-    let log_file = match fs::File::create(&log_path) {
-        Ok(f) => f,
+    let session_out = fs::File::create(&log_path).and_then(|f| Ok((f.try_clone()?, f)));
+    let (log_out, log_err) = match session_out {
+        Ok(pair) => pair,
         Err(e) => {
-            log(&format!("[{}] Не могу создать лог сессии: {e}", project.name));
-            return Outcome::Error;
+            return fail(format!("Не удалось создать лог сессии {}: {}", log_path.display(), io_reason(&e)));
         }
     };
+
+    if role != "in_progress" {
+        if let Err(e) = client.move_task_to_role(&task.gid, &placement.project_gid, "in_progress") {
+            log(&format!("[{}] Не удалось переместить в in_progress: {e}", project.name));
+        }
+    }
 
     let mut cmd = match engine {
         Engine::Claude => {
@@ -381,8 +428,8 @@ pub fn run_session(
     };
     cmd.current_dir(&project.dir)
         .env("AUTOPILOT_DIR", &apdir) // чтобы глобальная `asana` находила конфиг проекта
-        .stdout(log_file.try_clone().unwrap())
-        .stderr(log_file);
+        .stdout(log_out)
+        .stderr(log_err);
 
     let status_model = match engine {
         Engine::Claude => model_label.clone(),
@@ -405,8 +452,12 @@ pub fn run_session(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            log(&format!("[{}] Не удалось запустить {}: {e}", project.name, engine.name()));
-            return Outcome::Error;
+            return fail(format!(
+                "Не удалось запустить {} в {}: {}",
+                engine.name(),
+                project.dir.display(),
+                io_reason(&e)
+            ));
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -420,11 +471,13 @@ pub fn run_session(
     // Ожидание с хард-таймаутом
     let timeout = gcfg.daemon.session_timeout;
     let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut timed_out = false;
     let exit_code: i32 = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    timed_out = true;
                     log(&format!("[{}] Сессия превысила {timeout}с — убита по таймауту.", project.name));
                     let _ = child.kill();
                     let _ = child.wait();
@@ -443,13 +496,17 @@ pub fn run_session(
         }
     };
 
-    let log_content = fs::read_to_string(&log_path).unwrap_or_default();
-    let tail: String = {
-        let lines: Vec<&str> = log_content.lines().collect();
-        let start = lines.len().saturating_sub(10);
-        lines[start..].join("\n")
+    let tail = match fs::read_to_string(&log_path) {
+        Ok(content) => {
+            let lines: Vec<&str> = content.lines().collect();
+            lines[lines.len().saturating_sub(10)..].join("\n")
+        }
+        Err(e) => {
+            log(&format!("[{}] Не удалось прочитать лог сессии {}: {e}", project.name, log_path.display()));
+            String::new()
+        }
     };
-    println!("{tail}");
+    logger::block(&tail);
 
     if exit_code == 0 {
         log(&format!("[{}] Сессия успешно завершена.", project.name));
@@ -468,15 +525,31 @@ pub fn run_session(
         return Outcome::Limit;
     }
 
-    log(&format!(
-        "[{}] {} завершился с ошибкой (код {exit_code}), не похоже на лимит.",
-        project.name,
-        engine.title()
-    ));
-    if sleep_checking_stop(300) {
+    if stop_requested() {
         return Outcome::Stopped;
     }
-    Outcome::Error
+    // Паузу перед повтором выдерживает демон (backoff по проекту), а не эта
+    // функция: пока проект ждёт, остальные продолжают получать задачи.
+    let what = if timed_out {
+        format!("Сессия убита по таймауту {timeout} с")
+    } else {
+        format!("{} завершился с ошибкой (код {exit_code}), не похоже на лимит", engine.title())
+    };
+    fail(format!("{what}. Лог сессии: {}", log_path.display()))
+}
+
+/// Текст ошибки ввода-вывода; для отказа в доступе — с подсказкой про macOS.
+/// Долго живущий демон может потерять выданный ему доступ к `~/Documents` и
+/// другим защищённым каталогам (TCC) — тогда помогает только перезапуск.
+fn io_reason(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "{e}. Если из терминала путь доступен — вероятно, macOS отозвала у демона \
+             доступ к каталогу (TCC); помогает перезапуск демона"
+        )
+    } else {
+        e.to_string()
+    }
 }
 
 /// Последний лог сессии проекта (для status/logs/telegram).
